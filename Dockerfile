@@ -3,7 +3,8 @@ FROM gcc:14-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DATA_DIR=/data \
-    CC=gcc
+    CC=gcc \
+    AR=ar
 
 WORKDIR /app
 

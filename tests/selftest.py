@@ -161,6 +161,13 @@ def main() -> int:
         scenario_failure_keeps_cache(base, work)
         scenario_concurrency_dedup(base, work)
         scenario_snapshot_isolation(base, work)
+        scenario_static_library_build(base, work)
+        scenario_app_links_library(base, work)
+        scenario_library_impl_only_change(base, work)
+        scenario_library_indirect_header_change(base, work)
+        scenario_library_same_name_header(base, work)
+        scenario_bad_library_references(base, work)
+        scenario_request_validation_422(base)
     finally:
         if proc is not None:
             proc.terminate()
@@ -404,6 +411,400 @@ def scenario_snapshot_isolation(base: str, work: Path) -> None:
             ok = False
             print(f"    期望 iso={v}，实际 {out}")
     check("各产物与提交源码一一对应", ok)
+
+
+# --------------------------------------------------------------------- #
+# 场景 8：公共组件单独构建为静态库 .a，可从下载接口取库
+# --------------------------------------------------------------------- #
+def mathkit_library(mk_base: int | None = None, greeting: str | None = None) -> dict:
+    """mathkit 组件源码；mk_base/greeting 用于制造“只改实现/头内容”的版本。"""
+    header = (
+        "#ifndef MATHKIT_H\n#define MATHKIT_H\n"
+        "int mk_double(int x);\n"
+        "int mk_add(int a, int b);\n"
+        "#define MK_GREETING \"greet\"\n"
+        "#endif\n"
+    )
+    if greeting is not None:
+        header = (
+            "#ifndef MATHKIT_H\n#define MATHKIT_H\n"
+            "int mk_double(int x);\n"
+            "int mk_add(int a, int b);\n"
+            f'#define MK_GREETING "{greeting}"\n'
+            "#endif\n"
+        )
+    base = 0 if mk_base is None else mk_base
+    return {
+        "files": [
+            {"path": "include/mathkit/mathkit.h", "content": header},
+            {"path": "src/internal.h",
+             "content": "#ifndef MATHKIT_INTERNAL_H\n#define MATHKIT_INTERNAL_H\n"
+                        f"#define MK_BASE {base}\n#endif\n"},
+            {"path": "src/mathkit.c",
+             "content": '#include "mathkit/mathkit.h"\n#include "internal.h"\n'
+                        "int mk_double(int x){return MK_BASE + x * 2;}\n"
+                        "int mk_add(int a,int b){return MK_BASE + a + b;}\n"},
+        ],
+        "build_type": "static_library",
+        "include_dirs": ["include", "src"],
+        "public_include_dirs": ["include"],
+        "cflags": ["-Wall", "-Wextra", "-O2", "-fPIC"],
+        "program_name": "mathkit",
+    }
+
+
+def math_app() -> dict:
+    return {
+        "files": [
+            {"path": "src/main.c",
+             "content": '#include <stdio.h>\n#include "mathkit/mathkit.h"\n'
+                        "int main(void){"
+                        'printf("d=%d a=%d\\n", mk_double(21), mk_add(2,40));'
+                        "return 0;}\n"},
+        ],
+        "build_type": "program",
+        "include_dirs": [],
+        "cflags": ["-Wall", "-Wextra", "-O2"],
+        "program_name": "mathapp",
+        "libraries": [],  # 每个场景按构建号填入
+    }
+
+
+def scenario_static_library_build(base: str, work: Path) -> None:
+    print("\n[8] 公共组件单独构建静态库并下载 .a")
+    rec = wait_build(base, submit(base, mathkit_library())["build_id"])
+    check("静态库构建成功", rec["status"] == "succeeded", rec.get("error"))
+    check("记录标注 static_library 与库名",
+          rec["build_type"] == "static_library" and rec["library_name"] == "mathkit")
+    check("单元按对象级增量编译",
+          all(u["status"] == "compiled" for u in rec["units"])
+          and {u["source"] for u in rec["units"]} == {"src/mathkit.c"})
+    check("公开头目录已记录", rec["public_include_dirs"] == ["include"])
+
+    r = httpx.get(f"{base}/api/builds/{rec['build_id']}/download", timeout=30)
+    check("下载接口返回 .a",
+          r.status_code == 200
+          and 'filename="libmathkit.a"' in r.headers["content-disposition"])
+    archive = work / "libmathkit.a"
+    archive.write_bytes(r.content)
+    # ar t 验证归档真实有效且包含 mathkit 编译单元的对象（工作对象名为 mathkit.c.o）。
+    ar = subprocess.run(["ar", "t", str(archive)], capture_output=True, text=True)
+    check("归档内含 mathkit 对象",
+          ar.returncode == 0
+          and any("mathkit" in line and line.endswith(".o")
+                  for line in ar.stdout.split()))
+
+
+# --------------------------------------------------------------------- #
+# 场景 9：应用按构建号引用库，头目录追加在应用 include_dirs 之后，链接 .a
+# --------------------------------------------------------------------- #
+def scenario_app_links_library(base: str, work: Path) -> None:
+    print("\n[9] 应用按构建号引用静态库并链接运行")
+    lib = wait_build(base, submit(base, mathkit_library())["build_id"])
+
+    app_req = math_app()
+    app_req["libraries"] = [{"build_id": lib["build_id"]}]
+    rec = wait_build(base, submit(base, app_req)["build_id"])
+    check("引用库的应用构建成功", rec["status"] == "succeeded", rec.get("error"))
+    check("应用单元编译",
+          unit(rec, "src/main.c")["status"] == "compiled")
+    check("应用闭包只含库公开头，不含内部头",
+          unit(rec, "src/main.c")["included_headers"]
+          == ["_libdeps/lib0/include/mathkit/mathkit.h"])
+    check("库引用明细物化到应用快照与 work 目录",
+          len(rec["libraries"]) == 1
+          and rec["libraries"][0]["build_id"] == lib["build_id"]
+          and rec["libraries"][0]["resolved_include_dirs"]
+          == ["_libdeps/lib0/include"]
+          and rec["libraries"][0]["archive"].startswith("work/libs/"))
+    out = run_prog(download(base, rec, work / "app9"))
+    check("链接的 .a 生效，输出 d=42 a=42", out.strip() == "d=42 a=42", out)
+
+    # 原样重提：应用对象复用，仍重新链接出新程序。
+    rec2 = wait_build(base, submit(base, app_req)["build_id"])
+    check("重提应用对象复用",
+          unit(rec2, "src/main.c")["status"] == "reused")
+    check("复用后程序仍可运行",
+          run_prog(download(base, rec2, work / "app9b")).strip() == "d=42 a=42")
+
+
+# --------------------------------------------------------------------- #
+# 场景 10：只换库实现 —— 应用对象复用，程序重新链接并体现新 .a
+# --------------------------------------------------------------------- #
+def scenario_library_impl_only_change(base: str, work: Path) -> None:
+    print("\n[10] 换库版本只改实现：应用对象复用、程序重链接")
+    lib_v1 = wait_build(base, submit(base, mathkit_library(mk_base=0))["build_id"])
+
+    app_req = math_app()
+    app_req["libraries"] = [{"build_id": lib_v1["build_id"]}]
+    app_v1 = wait_build(base, submit(base, app_req)["build_id"])
+    check("v1 应用构建成功", app_v1["status"] == "succeeded", app_v1.get("error"))
+    key_v1 = unit(app_v1, "src/main.c")["cache_key"]
+    out_v1 = run_prog(download(base, app_v1, work / "impl1"))
+    check("v1 输出 d=42", out_v1.strip() == "d=42 a=42", out_v1)
+
+    # 只改库实现（内部头 internal.h 的 MK_BASE），公开头 mathkit.h 原样不动。
+    lib_v2 = wait_build(base, submit(base, mathkit_library(mk_base=100))["build_id"])
+    check("库 v2 构建成功且库自身单元重编",
+          lib_v2["status"] == "succeeded"
+          and unit(lib_v2, "src/mathkit.c")["status"] == "compiled")
+
+    app_req_v2 = math_app()
+    app_req_v2["libraries"] = [{"build_id": lib_v2["build_id"]}]
+    app_v2 = wait_build(base, submit(base, app_req_v2)["build_id"])
+    check("v2 应用构建成功", app_v2["status"] == "succeeded", app_v2.get("error"))
+    check("应用对象继续复用（缓存键不变）",
+          unit(app_v2, "src/main.c")["status"] == "reused"
+          and unit(app_v2, "src/main.c")["cache_key"] == key_v1)
+    check("物化的公开头路径不含库构建号（换版本路径稳定）",
+          unit(app_v2, "src/main.c")["included_headers"]
+          == ["_libdeps/lib0/include/mathkit/mathkit.h"])
+    check("链接使用 v2 的 .a（重新链接，结果体现新实现）",
+          run_prog(download(base, app_v2, work / "impl2")).strip()
+          == "d=142 a=142")
+    check("v2 记录链接了新构建号的库",
+          app_v2["libraries"][0]["build_id"] == lib_v2["build_id"])
+
+    # 切回 v1 构建号：仍复用同一对象，程序再次重链接回旧实现。
+    app_back = wait_build(base, submit(base, app_req)["build_id"])
+    check("切回 v1 后对象仍复用",
+          unit(app_back, "src/main.c")["status"] == "reused"
+          and unit(app_back, "src/main.c")["cache_key"] == key_v1)
+    check("重链接回 v1 实现",
+          run_prog(download(base, app_back, work / "impl3")).strip()
+          == "d=42 a=42")
+
+
+# --------------------------------------------------------------------- #
+# 场景 11：库公开头间接变化 —— 受影响应用单元重编（间接引用也算）
+# --------------------------------------------------------------------- #
+def scenario_library_indirect_header_change(base: str, work: Path) -> None:
+    print("\n[11] 换库版本改了实际引用的头（含间接）：受影响单元重编")
+
+    def comp_lib(bval: int) -> dict:
+        return {
+            "files": [
+                # 公开头 mathkit.h 间接引用同目录的 detail.h
+                {"path": "include/mathkit/mathkit.h",
+                 "content": '#ifndef MK_H\n#define MK_H\n#include "detail.h"\n'
+                            "int mk_value(void);\n#endif\n"},
+                {"path": "include/mathkit/detail.h",
+                 "content": f"#ifndef MK_DETAIL_H\n#define MK_DETAIL_H\n"
+                            f"#define MK_DETAIL {bval}\n#endif\n"},
+                {"path": "src/mathkit.c",
+                 "content": '#include "mathkit/mathkit.h"\n'
+                            "int mk_value(void){return MK_DETAIL + 1;}\n"},
+            ],
+            "build_type": "static_library",
+            "include_dirs": ["include"],
+            "public_include_dirs": ["include"],
+            "cflags": ["-Wall", "-Wextra", "-O2", "-fPIC"],
+            "program_name": "mkind",
+        }
+
+    def comp_app(lib_id: str) -> dict:
+        return {
+            "files": [
+                {"path": "src/main.c",
+                 "content": '#include <stdio.h>\n#include "mathkit/mathkit.h"\n'
+                            "int main(void){printf(\"v=%d\\n\", mk_value());"
+                            "return 0;}\n"},
+            ],
+            "build_type": "program",
+            "include_dirs": [],
+            "cflags": ["-Wall", "-O2"],
+            "program_name": "indapp",
+            "libraries": [{"build_id": lib_id}],
+        }
+
+    lib_v1 = wait_build(base, submit(base, comp_lib(1))["build_id"])
+    app_v1 = wait_build(base, submit(base, comp_app(lib_v1["build_id"]))["build_id"])
+    check("v1 成功且应用闭包含间接头 detail.h",
+          app_v1["status"] == "succeeded"
+          and set(unit(app_v1, "src/main.c")["included_headers"])
+          == {"_libdeps/lib0/include/mathkit/mathkit.h",
+              "_libdeps/lib0/include/mathkit/detail.h"},
+          app_v1.get("error"))
+    key_v1 = unit(app_v1, "src/main.c")["cache_key"]
+    check("v1 输出 v=2",
+          run_prog(download(base, app_v1, work / "indapp1")).strip() == "v=2")
+
+    # 只改间接头 detail.h（mathkit.h 与应用源码均不动）。
+    lib_v2 = wait_build(base, submit(base, comp_lib(40))["build_id"])
+    app_v2 = wait_build(base, submit(base, comp_app(lib_v2["build_id"]))["build_id"])
+    check("间接头变化后应用单元重编",
+          unit(app_v2, "src/main.c")["status"] == "compiled")
+    check("缓存键随间接头内容变化",
+          unit(app_v2, "src/main.c")["cache_key"] != key_v1)
+    check("新程序输出 v=41",
+          run_prog(download(base, app_v2, work / "indapp2")).strip() == "v=41")
+
+
+# --------------------------------------------------------------------- #
+# 场景 12：同名头 —— 应用 include_dirs 优先于库公开头目录
+# --------------------------------------------------------------------- #
+def scenario_library_same_name_header(base: str, work: Path) -> None:
+    print("\n[12] 同名头：应用头抢先于库头；库换同名头内容触发应用重编")
+    lib_payload = {
+        "files": [
+            {"path": "include/greet.h",
+             "content": '#ifndef GREET_H\n#define GREET_H\n'
+                        '#define WHO "library"\n#endif\n'},
+            {"path": "src/greet.c",
+             "content": '#include "greet.h"\n'
+                        "const char *who(void){return WHO;}\n"},
+        ],
+        "build_type": "static_library",
+        "include_dirs": ["include"],
+        "public_include_dirs": ["include"],
+        "cflags": ["-Wall", "-O2", "-fPIC"],
+        "program_name": "greetlib",
+    }
+    lib_v1 = wait_build(base, submit(base, lib_payload)["build_id"])
+
+    def app_payload(lib_id: str) -> dict:
+        return {
+            "files": [
+                # 应用自带同名 greet.h，位于应用自己的 include_dirs（更靠前）。
+                {"path": "appinc/greet.h",
+                 "content": '#ifndef APP_GREET_H\n#define APP_GREET_H\n'
+                            '#define WHO "application"\n#endif\n'},
+                {"path": "src/main.c",
+                 "content": '#include <stdio.h>\n#include "greet.h"\n'
+                            "const char *who(void);\n"
+                            "int main(void){"
+                            # WHO 宏由应用实际解析到的头决定（应用头 -> application）；
+                            # who() 函数体在库 .a 内、链接哪版库就输出哪版字符串。
+                            'printf("macro=%s fn=%s\\n", WHO, who());'
+                            "return 0;}\n"},
+            ],
+            "build_type": "program",
+            "include_dirs": ["appinc"],
+            "cflags": ["-Wall", "-O2"],
+            "program_name": "greeter",
+            "libraries": [{"build_id": lib_id}],
+        }
+
+    rec_v1 = wait_build(
+        base, submit(base, app_payload(lib_v1["build_id"]))["build_id"]
+    )
+    check("应用构建成功", rec_v1["status"] == "succeeded", rec_v1.get("error"))
+    check("应用同名头抢先（解析到 appinc 而非 _libdeps）",
+          unit(rec_v1, "src/main.c")["included_headers"] == ["appinc/greet.h"])
+    check("宏取自应用头、函数链接库 v1 实现",
+          run_prog(download(base, rec_v1, work / "greet1")).strip()
+          == "macro=application fn=library")
+
+    # 库换版本、修改库的同名 greet.h：应用解析到的仍是自己的头，对象复用；
+    # 但 .a 换了版本，重新链接后 who() 体现新实现。
+    lib_v2_payload = json_clone(lib_payload)
+    lib_v2_payload["files"][0]["content"] = (
+        '#ifndef GREET_H\n#define GREET_H\n#define WHO "library-v2"\n#endif\n'
+    )
+    lib_v2 = wait_build(base, submit(base, lib_v2_payload)["build_id"])
+    rec_v2 = wait_build(
+        base, submit(base, app_payload(lib_v2["build_id"]))["build_id"]
+    )
+    check("库同名头变化不影响应用（应用头抢先，对象复用）",
+          unit(rec_v2, "src/main.c")["status"] == "reused")
+    check("宏仍由应用头决定，函数随重链接切到库 v2",
+          run_prog(download(base, rec_v2, work / "greet2")).strip()
+          == "macro=application fn=library-v2")
+
+    # 去掉应用自带同名头后，应用应解析到库头并因此重编（同名头切换路径）。
+    no_shadow = app_payload(lib_v2["build_id"])
+    no_shadow["files"] = [f for f in no_shadow["files"]
+                          if f["path"] != "appinc/greet.h"]
+    no_shadow["include_dirs"] = []
+    rec_v3 = wait_build(base, submit(base, no_shadow)["build_id"])
+    check("撤掉应用同名头后解析到库头并重编",
+          unit(rec_v3, "src/main.c")["status"] == "compiled"
+          and unit(rec_v3, "src/main.c")["included_headers"]
+          == ["_libdeps/lib0/include/greet.h"])
+    check("应用改用库头宏，函数仍是库 v2 实现",
+          run_prog(download(base, rec_v3, work / "greet3")).strip()
+          == "macro=library-v2 fn=library-v2")
+
+
+# --------------------------------------------------------------------- #
+# 场景 13：库不存在 / 未构建成功 / 类型错误 —— 返回明确原因
+# --------------------------------------------------------------------- #
+def scenario_bad_library_references(base: str, work: Path) -> None:
+    print("\n[13] 库引用失败时返回原因")
+    app_req = math_app()
+
+    # (a) 不存在的构建号
+    app_req["libraries"] = [{"build_id": "deadbeef000000000000000000000000"}]
+    rec = wait_build(base, submit(base, app_req)["build_id"])
+    check("不存在的库构建号 -> failed 且原因明确",
+          rec["status"] == "failed"
+          and "does not exist" in (rec["error"] or ""),
+          rec.get("error"))
+    check("失败构建无下载链接", rec["download_path"] is None)
+
+    # (b) 引用一个还在 running / 已 failed 的库（用坏源码造一个 failed 库）
+    bad_lib_payload = mathkit_library()
+    bad_lib_payload["files"][2]["content"] = "int broken(void){ oops }\n"
+    bad_lib = wait_build(base, submit(base, bad_lib_payload)["build_id"])
+    check("坏库构建 failed", bad_lib["status"] == "failed")
+    app_req["libraries"] = [{"build_id": bad_lib["build_id"]}]
+    rec = wait_build(base, submit(base, app_req)["build_id"])
+    check("引用未成功的库 -> failed 并带状态与原因",
+          rec["status"] == "failed"
+          and "not been built successfully" in (rec["error"] or "")
+          and "status=failed" in (rec["error"] or ""),
+          rec.get("error"))
+
+    # (c) 引用一个 program 类型的构建号
+    prog = wait_build(base, submit(base, sample_project())["build_id"])
+    app_req["libraries"] = [{"build_id": prog["build_id"]}]
+    rec = wait_build(base, submit(base, app_req)["build_id"])
+    check("引用非静态库构建 -> failed 并说明类型不符",
+          rec["status"] == "failed"
+          and "not a static_library" in (rec["error"] or ""),
+          rec.get("error"))
+
+    # 失败库的下载接口返回 409
+    r = httpx.get(f"{base}/api/builds/{bad_lib['build_id']}/download", timeout=15)
+    check("失败库下载返回 409", r.status_code == 409)
+
+
+# --------------------------------------------------------------------- #
+# 场景 14：请求期校验（422）
+# --------------------------------------------------------------------- #
+def scenario_request_validation_422(base: str) -> None:
+    print("\n[14] 静态库/引用相关请求校验 422")
+
+    def post_code(payload: dict) -> int:
+        return httpx.post(f"{base}/api/builds", json=payload, timeout=30).status_code
+
+    lib = mathkit_library()
+    # 静态库不能再引用别的库
+    bad1 = json_clone(lib)
+    bad1["libraries"] = [{"build_id": "x"}]
+    check("static_library 带 libraries -> 422", post_code(bad1) == 422)
+
+    # program 不能声明 public_include_dirs
+    bad2 = sample_project()
+    bad2["public_include_dirs"] = ["include"]
+    check("program 带 public_include_dirs -> 422", post_code(bad2) == 422)
+
+    # 重复库引用
+    ok_lib = wait_build(base, submit(base, mathkit_library())["build_id"])
+    bad3 = math_app()
+    bad3["libraries"] = [{"build_id": ok_lib["build_id"]},
+                         {"build_id": ok_lib["build_id"]}]
+    check("重复库引用 -> 422", post_code(bad3) == 422)
+
+    # 占用保留前缀 _libdeps
+    bad4 = sample_project()
+    bad4["files"].append({"path": "_libdeps/x.h", "content": "#define X 1\n"})
+    check("保留前缀路径 -> 422", post_code(bad4) == 422)
+
+    # 非法 program_name（会被用于 lib<name>.a 文件名）
+    bad5 = json_clone(lib)
+    bad5["program_name"] = "../evil"
+    check("非法 program_name -> 422", post_code(bad5) == 422)
 
 
 if __name__ == "__main__":

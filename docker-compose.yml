@@ -8,6 +8,7 @@ services:
     environment:
       DATA_DIR: /data
       CC: gcc
+      AR: ar
       BUILD_WORKERS: "4"
     volumes:
       - ci-cache:/data

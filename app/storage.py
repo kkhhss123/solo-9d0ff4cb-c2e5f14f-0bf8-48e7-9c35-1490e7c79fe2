@@ -6,11 +6,14 @@
       builds/<build_id>/
         src/<project-relative paths>   # 本次提交的源码快照，构建期间固定不变
         work/<source>.o                 # 链接所用对象（命中时为缓存对象的硬链接/拷贝）
-        program                        # 最终可执行文件
-        record.json                    # 构建记录（原子写）
-      objects/<cache_key>/             # 每个编译单元的缓存槽
+        work/libs/lib<index>_<id>.a     # 引用库 .a 的私有物化副本（仅 program）
+        src/_libdeps/lib<index>/...     # 引用库公开头的物化副本（仅 program，
+        #                                路径不含库构建号，换库版本才能复用对象）
+        program | lib<name>.a           # 最终可执行文件 / 静态库归档
+        record.json                     # 构建记录（原子写）
+      objects/<cache_key>/              # 每个编译单元的缓存槽
         object.o
-        meta.json                      # 编译器、命令、参与哈希的文件闭包
+        meta.json                       # 编译器、命令、参与哈希的文件闭包
 """
 
 from __future__ import annotations
@@ -21,6 +24,9 @@ import posixpath
 import threading
 from pathlib import Path
 from typing import Any
+
+# 应用快照内为库公开头保留的目录前缀；提交的工程路径不得占用该命名空间。
+LIBDEPS_PREFIX = "_libdeps"
 
 
 def safe_rel_path(raw: str) -> str:
@@ -67,6 +73,14 @@ class Store:
 
     def build_program_path(self, build_id: str) -> Path:
         return self.build_dir(build_id) / "program"
+
+    def build_archive_path(self, build_id: str, library_name: str) -> Path:
+        """静态库归档产物：builds/<id>/lib<library_name>.a。"""
+        return self.build_dir(build_id) / f"lib{library_name}.a"
+
+    def build_libs_work_dir(self, build_id: str) -> Path:
+        """应用构建私有的库 .a 物化目录。"""
+        return self.build_work_dir(build_id) / "libs"
 
     def object_slot(self, cache_key: str) -> Path:
         return self.objects_dir / cache_key
